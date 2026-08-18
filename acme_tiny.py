@@ -13,7 +13,7 @@ LOGGER = logging.getLogger(__name__)
 LOGGER.addHandler(logging.StreamHandler())
 LOGGER.setLevel(logging.INFO)
 
-def get_crt(account_key, csr, acme_dir, log=LOGGER, CA=DEFAULT_CA, disable_check=False, directory_url=DEFAULT_DIRECTORY_URL, contact=None, check_port=None):
+def get_crt(account_key, csr, acme_dir, log=LOGGER, CA=DEFAULT_CA, disable_check=False, directory_url=DEFAULT_DIRECTORY_URL, contact=None, check_port=None, preferred_chain=None):
     directory, acct_headers, alg, jwk = None, None, None, None # global variables
 
     # helper functions - base64 encode for jose spec
@@ -164,9 +164,42 @@ def get_crt(account_key, csr, acme_dir, log=LOGGER, CA=DEFAULT_CA, disable_check
     if order['status'] != "valid":
         raise ValueError("Order failed: {0}".format(order))
 
-    # download the certificate
-    certificate_pem, _, _ = _send_signed_request(order['certificate'], None, "Certificate download failed")
+    # download the certificate (plus any alternate chains the CA offers)
+    certificate_pem, _, cert_headers = _send_signed_request(order['certificate'], None, "Certificate download failed")
     log.info("Certificate signed!")
+
+    # If a preferred chain is requested, select the offered chain whose topmost
+    # certificate is issued by that Subject Common Name (same behaviour as
+    # certbot's --preferred-chain). The ACME protocol advertises alternate
+    # chains through "alternate" Link headers on the certificate response
+    # (RFC 8555 section 7.4.2). This keeps serving the chain terminating at,
+    # e.g., "ISRG Root X1" while newer roots (such as ISRG Root YR) are not yet
+    # present in every trust store.
+    if preferred_chain:
+        def _chain_issuer_cn(chain_pem):
+            certs = re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", chain_pem, re.DOTALL)
+            if not certs:
+                return None
+            issuer = _cmd(["openssl", "x509", "-noout", "-issuer"], stdin=subprocess.PIPE,
+                          cmd_input=certs[-1].encode("utf8"), err_msg="OpenSSL Error").decode("utf8")
+            match = re.search(r"CN\s*=\s*([^,/\n]+)", issuer)
+            return match.group(1).strip() if match else None
+
+        link_headers = cert_headers.get_all("Link") if hasattr(cert_headers, "get_all") else []
+        alternate_urls = re.findall(r'<([^>]+)>\s*;\s*rel="alternate"', ", ".join(link_headers or []))
+        candidates = [certificate_pem]
+        for alternate_url in alternate_urls:
+            alternate_pem, _, _ = _send_signed_request(alternate_url, None, "Alternate certificate download failed")
+            candidates.append(alternate_pem)
+
+        for candidate in candidates:
+            if _chain_issuer_cn(candidate) == preferred_chain:
+                log.info("Using preferred chain issued by \"{0}\"".format(preferred_chain))
+                certificate_pem = candidate
+                break
+        else:
+            log.warning("No offered chain is issued by \"{0}\"; using the default chain".format(preferred_chain))
+
     return certificate_pem
 
 def main(argv=None):
@@ -189,10 +222,12 @@ def main(argv=None):
     parser.add_argument("--ca", default=DEFAULT_CA, help="DEPRECATED! USE --directory-url INSTEAD!")
     parser.add_argument("--contact", metavar="CONTACT", default=None, nargs="*", help="Contact details (e.g. mailto:aaa@bbb.com) for your account-key")
     parser.add_argument("--check-port", metavar="PORT", default=None, help="what port to use when self-checking the challenge file, default is port 80")
+    parser.add_argument("--preferred-chain", metavar="ISSUER_CN", default=None, help="Subject Common Name of the issuer of the topmost certificate in the desired chain (e.g. \"ISRG Root X1\"). When the CA offers alternate chains, the one issued by this name is selected. Falls back to the ACME_PREFERRED_CHAIN environment variable when unset.")
 
     args = parser.parse_args(argv)
     LOGGER.setLevel(args.quiet or LOGGER.level)
-    signed_crt = get_crt(args.account_key, args.csr, args.acme_dir, log=LOGGER, CA=args.ca, disable_check=args.disable_check, directory_url=args.directory_url, contact=args.contact, check_port=args.check_port)
+    preferred_chain = args.preferred_chain or os.environ.get("ACME_PREFERRED_CHAIN")
+    signed_crt = get_crt(args.account_key, args.csr, args.acme_dir, log=LOGGER, CA=args.ca, disable_check=args.disable_check, directory_url=args.directory_url, contact=args.contact, check_port=args.check_port, preferred_chain=preferred_chain)
     sys.stdout.write(signed_crt)
 
 if __name__ == "__main__": # pragma: no cover
